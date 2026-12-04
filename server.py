@@ -1,7 +1,7 @@
 import json, os, re, time, threading, urllib.parse, tempfile, uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import date, timedelta
-import httpx
+from curl_cffi import requests as creq
 from pypdf import PdfReader
 import openpyxl
 from openpyxl.styles import Font
@@ -18,7 +18,16 @@ ANACOM_BASE = "https://www.anacom.pt"
 FORM_URL = "https://www.anacom.pt/eh/termosITED.jsp?categoryId=336799"
 POST_URL = "https://www.anacom.pt/eh/index.jsp?categoryId=336799&channel="
 
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+# Headers de browser exigidos pelo WAF da ANACOM (sobretudo Origin/Sec-Fetch-* no POST)
+BROWSER_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
 
 
 import logging
@@ -38,8 +47,11 @@ def _retry(fn, attempts=3, base_delay=1.0):
     raise last
 
 def new_session():
-    s = httpx.Client(headers={"User-Agent": UA}, timeout=httpx.Timeout(120.0, connect=30.0), follow_redirects=True)
-    _retry(lambda: s.get(FORM_URL))
+    # curl_cffi imita a impressão digital TLS/HTTP2 do Chrome — exigido pelo WAF da ANACOM
+    s = creq.Session(impersonate="chrome", timeout=60)
+    r = _retry(lambda: s.get(FORM_URL))
+    if r.status_code != 200:
+        raise RuntimeError(f"ANACOM bloqueou o acesso ao formulário (HTTP {r.status_code}). Tente novamente mais tarde.")
     log.info("sessao ANACOM criada")
     return s
 
@@ -130,26 +142,24 @@ def parse_results(html):
 def fetch_all_results(s, distrito, concelho, ini, fim):
     pairs = build_body(distrito, concelho, ini, fim)
     # first page
-    r = s.post(POST_URL, content=pairs, timeout=90, headers={"Referer": FORM_URL, "Content-Type": "application/x-www-form-urlencoded"})
-    r.encoding = "iso-8859-15"
-    log.info("POST status=%s url=%s len=%d", r.status_code, r.url, len(r.text))
-    # debug: procurar indicadores de erro/bloqueio na resposta
-    snippet = r.text[:500].replace("\n", " ")
-    log.info("resposta snippet: %s", snippet)
-    total, results, cur, tot_pages = parse_results(r.text)
+    headers = dict(BROWSER_HEADERS, Referer=FORM_URL, Origin=ANACOM_BASE,
+                   **{"Content-Type": "application/x-www-form-urlencoded"})
+    r = s.post(POST_URL, data=pairs, timeout=90, headers=headers)
+    text = r.content.decode("iso-8859-15", errors="replace")
+    log.info("POST status=%s url=%s len=%d", r.status_code, r.url, len(text))
+    if r.status_code != 200:
+        raise RuntimeError(f"ANACOM recusou a pesquisa (HTTP {r.status_code}). O site pode estar a bloquear acessos automatizados; tente novamente mais tarde.")
+    total, results, cur, tot_pages = parse_results(text)
     log.info("parse_results: total=%d resultados=%d paginas=%d", total, len(results), tot_pages)
     all_results = list(results)
-    # follow pages: the form resubmission with same params but page number?
-    # ANACOM pagination uses GET with modo=resultado and a 'pagina' param? Let's inspect.
-    # Try incrementing by re-POSTing not needed; usually pagination links are GET with params + pagina=N
     page = 1
     while page < tot_pages:
         page += 1
         url = str(r.url).split("#")[0] + "&pagina=" + str(page)
         try:
-            rr = s.get(url, timeout=90, headers={"Referer": FORM_URL})
-            rr.encoding = "iso-8859-15"
-            _, res, _, _ = parse_results(rr.text)
+            rr = s.get(url, timeout=90, headers=dict(BROWSER_HEADERS, Referer=FORM_URL))
+            rtext = rr.content.decode("iso-8859-15", errors="replace")
+            _, res, _, _ = parse_results(rtext)
             if not res:
                 break
             all_results.extend(res)
@@ -175,8 +185,11 @@ def download_pdf(s, href, pk):
     else:
         url = ANACOM_BASE + "/eh/" + href
     # ensure categoryId present
-    r = s.get(url, timeout=120, headers={"Referer": FORM_URL})
-    r.raise_for_status()
+    r = s.get(url, timeout=120, headers=dict(BROWSER_HEADERS, Referer=FORM_URL))
+    if r.status_code != 200:
+        raise RuntimeError(f"ANACOM recusou o download do termo {pk} (HTTP {r.status_code})")
+    if not r.content.startswith(b"%PDF"):
+        raise RuntimeError(f"Resposta do termo {pk} não é um PDF (possível bloqueio temporário)")
     with open(path, "wb") as f:
         f.write(r.content)
     return path

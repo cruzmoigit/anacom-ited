@@ -20,12 +20,12 @@ Aplicação web (Python + HTML/JS) que permite pesquisar termos de responsabilid
 ## Requisitos
 
 - Python 3.10+
-- Dependências: `httpx`, `pypdf`, `openpyxl` (instaladas via `pip`).
+- Dependências: `curl_cffi`, `pypdf`, `openpyxl` (instaladas via `pip`).
 
 ## Instalação
 
 ```bash
-pip install httpx pypdf openpyxl
+pip install curl_cffi pypdf openpyxl
 ```
 
 ## Execução
@@ -41,7 +41,7 @@ Abrir no browser: `http://127.0.0.1:8765`
 
 ```
 anacom-ited/
-├── server.py          # backend (http.server + httpx + pypdf + openpyxl)
+├── server.py          # backend (http.server + curl_cffi + pypdf + openpyxl)
 ├── distritos.json     # mapeamento Distrito -> Concelhos (extraído do site ANACOM)
 └── static/
     └── index.html     # frontend
